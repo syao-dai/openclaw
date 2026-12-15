@@ -42,7 +42,12 @@ async function spawn(
 ) {
   const tool = await getSessionsSpawnTool(context);
   const result = await tool.execute("spawn", { task: "do thing", ...args });
-  expect(result.details).toMatchObject({ status: "accepted", runId: expect.any(String) });
+  // Fork behavior: a plain hidden run blocks until the child settles (relay), so the mocked
+  // immediately-settled child yields "completed"; the lifecycle under test is the same.
+  expect(result.details).toMatchObject({
+    status: expect.stringMatching(/^(accepted|completed)$/),
+    runId: expect.any(String),
+  });
 }
 function childOf(ctx: ReturnType<typeof setupSessionsSpawnGatewayMock>) {
   const child = ctx.getChild();

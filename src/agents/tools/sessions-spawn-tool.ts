@@ -5,6 +5,7 @@ import {
   captureExecRequestOwners,
   withExecRequestOwners,
 } from "../../infra/exec-request-context.js";
+import { createSubsystemLogger } from "../../logging/subsystem.js";
 import { resolveSnakeCaseParamKey } from "../../param-key.js";
 import {
   isSubagentSessionKey,
@@ -71,6 +72,7 @@ import { readSessionsSpawnCyberAccessProgram } from "./sessions-spawn-access-pro
 import { resolveSessionsSpawnAcpUnavailableMessage } from "./sessions-spawn-acp-availability.js";
 import { describeSessionsSpawnAgentId } from "./sessions-spawn-agent-id.js";
 import type { SessionsSpawnToolOptions } from "./sessions-spawn-options.js";
+import { waitForSubagentRunWithRelay } from "./sessions-spawn-subagent-relay.js";
 import { resolveSessionsSpawnThreadAvailability } from "./sessions-spawn-thread-availability.js";
 import { createSessionsSpawnToolSchema } from "./sessions-spawn-tool.schema.js";
 
@@ -94,6 +96,39 @@ const loadVisibleSpawnModule = createLazyPromise(() => import("./sessions-spawn-
 function assertSpawnSource(signal: AbortSignal | undefined, assertSource: () => void): void {
   signal?.throwIfAborted();
   assertSource();
+}
+
+const log = createSubsystemLogger("agents/tools/sessions-spawn");
+
+/** Returns why a plain accepted spawn must not block on the relay, or undefined when it may. */
+function resolveRelayExclusionReason(params: {
+  collect: boolean;
+  swarmCollector: boolean;
+  swarm: boolean;
+  worktree: boolean;
+  expectsCompletionMessage: boolean;
+  completionTarget: unknown;
+  result: { mode?: unknown; runId?: unknown; childSessionKey?: unknown };
+}): string | undefined {
+  if (params.collect || params.swarmCollector || params.swarm) {
+    return "collect/swarm";
+  }
+  if (params.worktree) {
+    return "worktree";
+  }
+  if (!params.expectsCompletionMessage) {
+    return "expectsCompletionMessage=false";
+  }
+  if (params.completionTarget !== undefined) {
+    return `completionTarget=${JSON.stringify(params.completionTarget)}`;
+  }
+  if (params.result.mode !== "run") {
+    return `mode=${String(params.result.mode)}`;
+  }
+  if (!params.result.runId || !params.result.childSessionKey) {
+    return "missing runId/childSessionKey";
+  }
+  return undefined;
 }
 
 function recordAcceptedSessionSpawn(
@@ -488,6 +523,7 @@ export function createSessionsSpawnTool(
 
         const { spawnSubagentDirect } = await loadSubagentSpawnModule();
         assertActive();
+        const spawnStartedAt = Date.now();
         const checkoutParams = params.worktree === true ? params : {};
         const result = await spawnSubagentDirect(
           {
@@ -549,6 +585,41 @@ export function createSessionsSpawnTool(
         );
 
         recordAcceptedSessionSpawn(result, result.context, collect);
+        // Fork behavior: a plain hidden native run blocks until the child settles and relays
+        // its progress into this run's stream. Collector/swarm/worktree spawns, persistent
+        // sessions and `completionTarget` handoffs deliver through their own paths, so they
+        // must not block here.
+        const relayExcludedReason = resolveRelayExclusionReason({
+          collect,
+          swarmCollector: opts?.swarmCollector === true,
+          swarm:
+            typeof params.groupId === "string" ||
+            typeof params[SWARM_CODE_MODE_IDEMPOTENCY_KEY] === "string",
+          worktree: params.worktree === true,
+          expectsCompletionMessage,
+          completionTarget,
+          result,
+        });
+        if (result.status === "accepted" && !relayExcludedReason) {
+          const settled = await waitForSubagentRunWithRelay({
+            result: {
+              ...result,
+              runId: result.runId as string,
+              childSessionKey: result.childSessionKey as string,
+            },
+            parentSessionKey: opts?.agentSessionKey,
+            parentRunId: opts?.requesterRunId,
+            startTime: spawnStartedAt,
+            spawnElapsedMs: Date.now() - spawnStartedAt,
+            signal: executionSignal,
+          });
+          if (settled) {
+            return jsonResult(settled);
+          }
+        } else if (result.status === "accepted") {
+          // Explains why a plain spawn returned immediately instead of blocking and relaying.
+          log.info(`sessions_spawn relay skipped: ${relayExcludedReason}`);
+        }
         return spawnResult(result);
       }),
     ),
