@@ -14,6 +14,7 @@ import type { ImageContent } from "../agents/command/types.js";
 import { toOpenAiChatCompletionsUsage, type OpenAiChatCompletionsUsage } from "../agents/usage.js";
 import { getRuntimeConfig } from "../config/io.js";
 import type { GatewayHttpChatCompletionsConfig } from "../config/types.gateway.js";
+import { onAgentEventForRun } from "../infra/agent-events.js";
 import { formatErrorMessage } from "../infra/errors.js";
 import { logWarn } from "../logger.js";
 import {
@@ -139,6 +140,118 @@ function writeChatCompletionChoice(
   writeChatCompletionChunk(res, identity, {
     choices: [{ index: 0, delta, finish_reason: finishReason }],
   });
+}
+
+// Signals that the model is reasoning without forwarding the actual chain-of-thought:
+// open-webui's middleware already renders any non-empty `reasoning_content` delta as a
+// collapsible "reasoning" block, so a static placeholder surfaces a thinking indicator
+// while the real thinking text (evt.data.text/delta) is deliberately never sent here.
+const REASONING_PLACEHOLDER_TEXT = "Thinking…";
+// Heartbeat cadence for the "." kept-alive drip appended while a thinking phase is
+// still open, so a long reasoning stretch keeps visibly ticking without leaking text.
+const REASONING_HEARTBEAT_INTERVAL_MS = 30_000;
+
+// Tool execution reuses the same reasoning_content bubble/heartbeat as thinking.
+// There is no safe OpenAI-compatible signal for "the server already ran and
+// finished a tool call this turn": any non-empty `delta.tool_calls` gets
+// accumulated by open-webui's middleware and queued for open-webui itself to
+// execute once the stream ends, regardless of finish_reason. reasoning_content
+// has no such side effect, so a tool-start item event just relabels the same
+// placeholder/heartbeat instead of opening a second channel.
+function buildToolActivityPlaceholderText(title: unknown): string {
+  return typeof title === "string" && title ? `Running: ${title}` : "Working…";
+}
+
+// `reasoning_content` is an OpenAI-compatible extension absent from the SDK delta type.
+function writeAssistantReasoningChunk(
+  res: ServerResponse,
+  identity: ChatCompletionStreamIdentity,
+  content: string,
+) {
+  writeSse(res, {
+    id: identity.runId,
+    object: "chat.completion.chunk",
+    created: identity.created,
+    model: identity.model,
+    choices: [{ index: 0, delta: { reasoning_content: content }, finish_reason: null }],
+  });
+}
+
+/**
+ * Chat-protocol only side channel: observes the run's agent events next to
+ * startOpenAiCompatibleStream (which stays untouched) and writes placeholder /
+ * heartbeat `reasoning_content` chunks. Returns a disposer; it is also released
+ * automatically on abort. The caller must dispose before writing terminal frames.
+ */
+export function startReasoningIndicator(params: {
+  res: ServerResponse;
+  identity: ChatCompletionStreamIdentity;
+  runId: string;
+  signal: AbortSignal;
+}): () => void {
+  const { res, identity, runId, signal } = params;
+  let disposed = false;
+  let wrotePlaceholder = false;
+  let timer: ReturnType<typeof setInterval> | null = null;
+  const stopTimer = () => {
+    if (timer) {
+      clearInterval(timer);
+      timer = null;
+    }
+  };
+  const startTimer = () => {
+    if (timer || disposed) {
+      return;
+    }
+    timer = setInterval(() => {
+      if (disposed || res.writableEnded || res.destroyed) {
+        dispose();
+        return;
+      }
+      writeAssistantReasoningChunk(res, identity, ".");
+    }, REASONING_HEARTBEAT_INTERVAL_MS);
+    timer.unref?.();
+  };
+  const unsubscribe = onAgentEventForRun(runId, (evt) => {
+    if (disposed) {
+      return;
+    }
+    if (evt.stream === "assistant") {
+      // Reasoning can resume after prose (e.g. between tool calls in the same
+      // run) — re-arm the placeholder so a later thinking phase is signaled too.
+      wrotePlaceholder = false;
+      stopTimer();
+    } else if (evt.stream === "thinking") {
+      if (!wrotePlaceholder) {
+        wrotePlaceholder = true;
+        writeAssistantReasoningChunk(res, identity, REASONING_PLACEHOLDER_TEXT);
+      }
+      startTimer();
+    } else if (evt.stream === "item") {
+      // Only the first item in an otherwise-quiet stretch writes a placeholder; later
+      // tool calls just keep the existing bubble's heartbeat alive.
+      if (!wrotePlaceholder && evt.data?.phase === "start") {
+        wrotePlaceholder = true;
+        writeAssistantReasoningChunk(
+          res,
+          identity,
+          buildToolActivityPlaceholderText(evt.data?.title),
+        );
+      }
+      startTimer();
+    }
+  });
+  function dispose() {
+    if (disposed) {
+      return;
+    }
+    disposed = true;
+    stopTimer();
+    unsubscribe();
+    signal.removeEventListener("abort", dispose);
+  }
+  signal.addEventListener("abort", dispose, { once: true });
+  return dispose;
 }
 
 function writeAssistantToolCallsIncrementalChunks(
@@ -602,6 +715,12 @@ export async function handleOpenAiHttpRequest(
 
   setSseHeaders(res);
   writeChatCompletionChoice(res, streamIdentity, { role: "assistant" });
+  const stopReasoningIndicator = startReasoningIndicator({
+    res,
+    identity: streamIdentity,
+    runId,
+    signal: abortController.signal,
+  });
   startOpenAiCompatibleStream({
     protocol: "chat",
     res,
@@ -611,6 +730,7 @@ export async function handleOpenAiHttpRequest(
     run: runAgentCommand,
     writeDelta: (content) => writeChatCompletionChoice(res, streamIdentity, { content }),
     complete: ({ result, delta, toolCalls, stopReason }) => {
+      stopReasoningIndicator();
       if (delta) {
         writeChatCompletionChoice(res, streamIdentity, { content: delta });
       }
@@ -628,7 +748,10 @@ export async function handleOpenAiHttpRequest(
         writeChatCompletionChunk(res, streamIdentity, { choices: [], usage });
       }
     },
-    fail: (error) => writeSse(res, { error }),
+    fail: (error) => {
+      stopReasoningIndicator();
+      writeSse(res, { error });
+    },
   });
   return true;
 }
