@@ -94,6 +94,8 @@ For a local change, inspect the affected path and verify the result there. When 
 - **Visual changes** need inspected, sanitized before/after screenshots in chat and embedded in PR before merge or completion ([gate](.agents/skills/openclaw-pr-maintainer/references/media.md#screenshot-completion-gate)).
 - **Choose one review route.** Follow [local review](docs/reference/pull-request-review-flow.md#local-review-before-a-pr) for maintainer requirements, contributor guidance, and the hosted fallback. ClawSweeper is advisory. Address real findings together and request another hosted review only when needed, after branch, body, and proof are current. Reject findings that add restrictions without concrete harm and explain why. A maintainer's explicit land instruction does not wait for a pending or stale review ([review flow](docs/reference/pull-request-review-flow.md#clawsweeper)).
 
+Python tooling: manage Python packages with **uv** (no bare `pip`; use `uv venv` / `uv pip install` / `uv run --with <pkg>` / `uvx`). Before running scripts that print CJK text under Windows PowerShell, set UTF-8 first (`chcp 65001` or `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8`; Python: `PYTHONIOENCODING=utf-8`) or the output is mojibake.
+
 ## Authority and safety
 
 - Landing, red `main`, live ops, releases, advisories, bulk triage: read the [maintainer skill](.agents/skills/openclaw-pr-maintainer/SKILL.md#maintainer-authority) first.
