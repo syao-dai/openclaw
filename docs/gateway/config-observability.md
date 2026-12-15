@@ -84,11 +84,12 @@ writer is best-effort, not a lossless compliance archive.
 }
 ```
 
-- Default log file: `<stateDir>/logs/openclaw-YYYY-MM-DD.log`; named profiles use their own state directory and `openclaw-<profile>-YYYY-MM-DD.log`. When `logs/` is unsafe or unavailable (and always on Windows), OpenClaw uses `tmp/openclaw-<uid>` under the same state directory, or `tmp/openclaw` without a numeric user ID. Dated log files are pruned after 24 hours. See [log locations](/logging#where-logs-live).
+- Default log file: `<stateDir>/logs/openclaw-YYYY-MM-DD.log`; named profiles use their own state directory and `openclaw-<profile>-YYYY-MM-DD.log`. When `logs/` is unsafe or unavailable (and always on Windows), OpenClaw uses `tmp/openclaw-<uid>` under the same state directory, or `tmp/openclaw` without a numeric user ID. Dated log files are pruned after 24 hours by default (see `retentionDays`). See [log locations](/logging#where-logs-live).
 - Set `logging.file` for a stable path.
 - `consoleLevel` bumps to `debug` when `--verbose`.
 - `consoleStyle`: `"pretty"` or `"json"`. The earlier `"compact"` value is retired; [`openclaw doctor --fix`](/cli/doctor) maps it to `"pretty"`.
 - `maxFileBytes`: maximum active log file size in bytes before rotation (positive integer; default: `104857600` = 100 MB). OpenClaw keeps up to five numbered archives beside the active file.
+- `retentionDays`: number of days to keep dated rolling log files (`openclaw-YYYY-MM-DD.log`) before pruning (positive integer; default: `1`). Only applies to the dated rolling filename pattern, not a custom `logging.file` path.
 - File logs store raw records with owner-only (`0600`) permissions. Direct file reads bypass redaction; protect them like the agent/state databases.
 - `redactPatterns`: regexes for best-effort masking of console output, log tails, diagnostic exports, and OTLP log records. Setting this **replaces** only the default string regex list for log output. Built-in form-body, structured auth-header, and bare AWS key protections always apply. Diagnostic helpers merge your patterns with the default string list. Tool arguments, tool results, and session transcript text are not secret-masked.
 - Egress log and diagnostic redaction is always on and is no longer configurable. [`openclaw doctor --fix`](/cli/doctor) removes the retired switch from older config files. Configuration snapshots, audit output, command-line diagnostics, and credential-bearing URLs retain their masking.

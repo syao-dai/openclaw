@@ -41,6 +41,7 @@ export type { LoggerSettings } from "./types.js";
 const DEFAULT_LOG_DIR = DEFAULT_POSIX_TMP_ROOT;
 const DEFAULT_LOG_FILE = `${DEFAULT_LOG_DIR}/openclaw.log`; // legacy single-file path
 
+const DEFAULT_LOG_RETENTION_DAYS = 1;
 const DEFAULT_MAX_LOG_FILE_BYTES = 100 * 1024 * 1024; // 100 MB
 let cachedHostname: string | null = null;
 
@@ -50,6 +51,7 @@ type ResolvedSettings = {
   level: LogLevel;
   file: string;
   maxFileBytes: number;
+  maxLogAgeMs: number;
 };
 type ResolvedRuntimeSettings = ResolvedSettings & {
   rolling: boolean;
@@ -423,6 +425,7 @@ function resolveSettings(): ResolvedRuntimeSettings {
       level: "silent",
       file: DEFAULT_LOG_FILE,
       maxFileBytes: DEFAULT_MAX_LOG_FILE_BYTES,
+      maxLogAgeMs: resolveMaxLogAgeMs(undefined),
       rolling: false,
     };
   }
@@ -435,6 +438,7 @@ function resolveSettings(): ResolvedRuntimeSettings {
       level: "silent",
       file: resolveDefaultRollingLogFileName(),
       maxFileBytes: DEFAULT_MAX_LOG_FILE_BYTES,
+      maxLogAgeMs: resolveMaxLogAgeMs(undefined),
       rolling: true,
       defaultRoot: true,
     };
@@ -449,9 +453,10 @@ function resolveSettings(): ResolvedRuntimeSettings {
   const rolling = cfg?.file ? isLegacyRollingLogFilePath(cfg.file) : true;
   const file = resolveActiveLogFileWithMode(cfg?.file ?? resolveDefaultActiveLogFile(), rolling);
   const maxFileBytes = resolveMaxLogFileBytes(cfg?.maxFileBytes);
+  const maxLogAgeMs = resolveMaxLogAgeMs(cfg?.retentionDays);
   const defaultRoot =
     !cfg?.file && !(process.env.VITEST === "true" && process.env.OPENCLAW_TEST_FILE_LOG === "1");
-  return { level, file, maxFileBytes, rolling, defaultRoot };
+  return { level, file, maxFileBytes, maxLogAgeMs, rolling, defaultRoot };
 }
 
 function getRuntimeFileTarget(settings: ResolvedRuntimeSettings) {
@@ -461,6 +466,7 @@ function getRuntimeFileTarget(settings: ResolvedRuntimeSettings) {
       file,
       settings.rolling,
       settings.target?.defaultRoot ?? settings.defaultRoot,
+      settings.maxLogAgeMs,
     );
   }
   return settings.target;
@@ -574,6 +580,14 @@ function buildLogger(): TsLogger<LogObj> {
   return logger;
 }
 
+function resolveMaxLogAgeMs(raw: unknown): number {
+  const days =
+    typeof raw === "number" && Number.isFinite(raw) && raw > 0
+      ? Math.floor(raw)
+      : DEFAULT_LOG_RETENTION_DAYS;
+  return days * 24 * 60 * 60 * 1000;
+}
+
 function resolveMaxLogFileBytes(raw: unknown): number {
   if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
     return Math.floor(raw);
@@ -650,6 +664,7 @@ export async function getResolvedLoggerSettings(): Promise<LoggerResolvedSetting
     level: settings.level,
     file: await fileLogTransport.resolveTarget(target).catch(() => undefined),
     maxFileBytes: settings.maxFileBytes,
+    maxLogAgeMs: settings.maxLogAgeMs,
   };
 }
 

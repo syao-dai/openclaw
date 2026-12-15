@@ -42,7 +42,7 @@ The date uses the gateway host's local timezone. When `logs/` is unsafe or
 unavailable (and always on Windows), OpenClaw uses `tmp/openclaw-<uid>` under
 the same state directory instead (`tmp/openclaw` without a numeric user ID).
 It never falls back to another Gateway's logs. Dated log files are pruned after
-24 hours.
+24 hours by default; set `logging.retentionDays` to keep them longer.
 
 After upgrading from the host-wide `/tmp/openclaw/` default, use `openclaw logs`
 to discover the active path or update external file collectors to the selected

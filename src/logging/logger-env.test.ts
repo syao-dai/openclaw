@@ -6,6 +6,7 @@ import { getResolvedLoggerSettings, resetLogger, setLoggerOverride } from "./log
 import { loggingState } from "./state.js";
 
 const defaultMaxFileBytes = 100 * 1024 * 1024;
+const defaultMaxLogAgeMs = 24 * 60 * 60 * 1000;
 const testLogPath = path.join(os.tmpdir(), "openclaw-test-env-log-level.log");
 function configure(overrides: Parameters<typeof setLoggerOverride>[0]) {
   setLoggerOverride({
@@ -41,6 +42,7 @@ it("applies a valid env override to both file and console levels", async () => {
     level: "debug",
     file: testLogPath,
     maxFileBytes: defaultMaxFileBytes,
+    maxLogAgeMs: defaultMaxLogAgeMs,
   });
   expect(getConsoleSettings()).toEqual({ level: "debug", style: "json" });
 });
@@ -58,6 +60,7 @@ it.each([
     expect(await getResolvedLoggerSettings()).toMatchObject({
       level,
       maxFileBytes: defaultMaxFileBytes,
+      maxLogAgeMs: defaultMaxLogAgeMs,
     });
     expect((await getResolvedLoggerSettings()).level).toBe(level);
     const warnings = envWarnings(stderrSpy);

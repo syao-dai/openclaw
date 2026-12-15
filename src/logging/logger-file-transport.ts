@@ -49,6 +49,7 @@ type FileLogTargetPreparation = {
   prepared: boolean;
   file: string;
   rolling: boolean;
+  maxLogAgeMs?: number;
   defaultRoot?: DefaultFileLogRootPreparation;
 };
 
@@ -94,7 +95,7 @@ function prepareTarget(
   }
   if (synchronous) {
     try {
-      prepareFileLogTarget(resolveTarget(target, true), target.rolling);
+      prepareFileLogTarget(resolveTarget(target, true), target.rolling, target.maxLogAgeMs);
       target.prepared = true;
     } catch {}
     return;
@@ -105,6 +106,7 @@ function prepareTarget(
         type: "prepare",
         file,
         rolling: target.rolling,
+        maxAgeMs: target.maxLogAgeMs,
       }),
     )
     .then(() => {
@@ -530,10 +532,12 @@ export const fileLogTransport = resolveGlobalSingleton(
         file: string,
         rolling: boolean,
         defaultRoot: boolean | DefaultFileLogRootPreparation = false,
+        maxLogAgeMs?: number,
       ): FileLogTargetPreparation => ({
         file,
         rolling,
         prepared: false,
+        ...(maxLogAgeMs !== undefined ? { maxLogAgeMs } : {}),
         ...(defaultRoot
           ? {
               defaultRoot:

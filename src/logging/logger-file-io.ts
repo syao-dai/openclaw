@@ -57,10 +57,10 @@ export function rotateLogFile(file: string): boolean {
   }
 }
 
-function pruneOldRollingLogs(dir: string): void {
+function pruneOldRollingLogs(dir: string, maxAgeMs: number): void {
   try {
     const entries = fs.readdirSync(dir, { withFileTypes: true });
-    const cutoff = Date.now() - MAX_LOG_AGE_MS;
+    const cutoff = Date.now() - maxAgeMs;
     for (const entry of entries) {
       if (!entry.isFile()) {
         continue;
@@ -83,10 +83,14 @@ function pruneOldRollingLogs(dir: string): void {
   }
 }
 
-export function prepareFileLogTarget(file: string, rolling: boolean): void {
+export function prepareFileLogTarget(
+  file: string,
+  rolling: boolean,
+  maxAgeMs: number = MAX_LOG_AGE_MS,
+): void {
   ensureLogDirectorySync(path.dirname(file));
   if (rolling) {
-    pruneOldRollingLogs(path.dirname(file));
+    pruneOldRollingLogs(path.dirname(file), maxAgeMs);
   }
 }
 
@@ -107,7 +111,7 @@ export function resolveDefaultFileLogTarget(file: string, root: DefaultFileLogRo
 
 export type FileLogIORequest =
   | { type: "resolveDefault"; file: string; root: DefaultFileLogRoot }
-  | { type: "prepare"; file: string; rolling: boolean }
+  | { type: "prepare"; file: string; rolling: boolean; maxAgeMs?: number }
   | { type: "size"; file: string }
   | { type: "append"; file: string; payload: string; rotate: boolean };
 export type FileLogIOResults = {
@@ -125,7 +129,7 @@ export async function executeFileLogIO(
     case "resolveDefault":
       return resolveDefaultFileLogTarget(request.file, request.root);
     case "prepare":
-      return prepareFileLogTarget(request.file, request.rolling);
+      return prepareFileLogTarget(request.file, request.rolling, request.maxAgeMs);
     case "size":
       try {
         return fs.statSync(request.file).size;
