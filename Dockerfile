@@ -21,6 +21,9 @@ ARG OPENCLAW_NODE_TRIXIE_SLIM_DIGEST="sha256:43b9ba1142b8dcf33fa8f922ca1be85714a
 # Keep in sync with .github/actions/setup-node-env/action.yml and seed-bun-from-image.mjs.
 # To update: docker buildx imagetools inspect docker.io/oven/bun:<version> and use the manifest-list digest.
 ARG OPENCLAW_BUN_IMAGE="docker.io/oven/bun:1.4.4@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb4720b407548f1d"
+# Fork: pinned uv image (copied into the runtime image; no curl | sh at build time).
+# To update: docker buildx imagetools inspect ghcr.io/astral-sh/uv:<version> and use the index digest.
+ARG OPENCLAW_UV_IMAGE="ghcr.io/astral-sh/uv:0.13.15@sha256:9e1afff0fa28872489c48436636abdb8b81f1a7cb4ad2052e73cb28b834f0027"
 
 # Base images are pinned to SHA256 digests for reproducible builds.
 # Dependabot refreshes these reviewed base snapshots; runtime stages apply
@@ -28,6 +31,52 @@ ARG OPENCLAW_BUN_IMAGE="docker.io/oven/bun:1.4.4@sha256:1d22548f177f4ff38e0c15ba
 # To update, run: docker buildx imagetools inspect docker.io/library/node:24-trixie and
 # docker.io/library/node:24-trixie-slim (or podman) and replace the digests above with the
 # current multi-arch manifest list entries.
+
+# ── Fork stage: fetch langfuse skill from upstream repo ────────
+# Uses sparse checkout to pull only skills/langfuse, keeping the layer small.
+# The full trixie image already ships git.
+FROM ${OPENCLAW_NODE_TRIXIE_IMAGE} AS langfuse-skill
+RUN git clone --depth 1 --filter=blob:none --sparse \
+      https://github.com/langfuse/skills.git /tmp/langfuse-skills && \
+    cd /tmp/langfuse-skills && \
+    git sparse-checkout set skills/langfuse
+
+# ── Fork stage: pinned uv binary ───────────────────────────────
+FROM ${OPENCLAW_UV_IMAGE} AS uv-bin
+
+# ── Fork stage: Python 3.13 built from source ──────────────────
+# Debian trixie ships python3 3.13.5; Black Duck matches on the upstream version
+# number and flags it, so the runtime image carries this pinned build instead of
+# the apt package. Built in a disposable stage so compilers never reach the runtime.
+# Security: 3.13.4+ is required for the CVE-2025-4517 tarfile filter="data" fix; the
+# freshly built interpreter also upgrades pip and wheel (CVE-2026-24049 fixed in wheel 0.46.2).
+# CVE-2018-20225 (pip --extra-index-url dependency confusion) has no upstream fix; never pass
+# --extra-index-url for private packages (use --index-url or uv with an explicit index).
+# Bump PYTHON_VERSION and PYTHON_SHA256 together (sha256 of Python-<ver>.tar.xz).
+FROM ${OPENCLAW_NODE_TRIXIE_IMAGE} AS python-build
+ARG PYTHON_VERSION=3.13.18
+ARG PYTHON_SHA256=abb0102e6d4ae027509bcb82327d9dd85515b44a3ba8ad538cfc5e9847029f68
+RUN --mount=type=cache,id=openclaw-trixie-apt-cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=openclaw-trixie-apt-lists,target=/var/lib/apt,sharing=locked \
+    apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      build-essential libssl-dev zlib1g-dev libncurses-dev libreadline-dev libsqlite3-dev \
+      libgdbm-dev libdb5.3-dev libbz2-dev libexpat1-dev liblzma-dev libffi-dev uuid-dev
+RUN cd /tmp && \
+    curl -fsSLO --retry 5 --retry-all-errors --retry-delay 2 \
+      "https://www.python.org/ftp/python/${PYTHON_VERSION}/Python-${PYTHON_VERSION}.tar.xz" && \
+    echo "${PYTHON_SHA256}  Python-${PYTHON_VERSION}.tar.xz" | sha256sum -c - && \
+    tar -xf "Python-${PYTHON_VERSION}.tar.xz" && \
+    cd "Python-${PYTHON_VERSION}" && \
+    ./configure --prefix=/opt/python --enable-optimizations --with-ensurepip=install && \
+    make -j"$(nproc)" && \
+    make altinstall && \
+    cd / && rm -rf /tmp/Python-*
+RUN /opt/python/bin/python3.13 -m pip install --no-cache-dir --retries 5 --upgrade pip "wheel>=0.46.2" && \
+    ln -sf python3.13 /opt/python/bin/python3 && \
+    ln -sf pip3.13 /opt/python/bin/pip3 && \
+    find /opt/python -depth \( -type d \( -name test -o -name tests -o -name idle_test -o -name __pycache__ \) \) -exec rm -rf {} + && \
+    rm -rf /opt/python/lib/python3.13/config-3.13-* /opt/python/include
 
 FROM ${OPENCLAW_NODE_TRIXIE_IMAGE} AS workspace-deps
 ARG OPENCLAW_EXTENSIONS
@@ -134,7 +183,11 @@ COPY --from=bun-binary /usr/local/bin/bun /usr/local/bin/bun
 # Source asset preparation builds external plugins before runtime pruning.
 # Its build dependencies stay in this disposable stage; production remains filtered.
 RUN --mount=type=cache,id=openclaw-pnpm-store,target=/root/.local/share/pnpm/store,sharing=locked \
+    pnpm config set network-concurrency 3 && \
     NODE_OPTIONS=--max-old-space-size=2048 pnpm install --frozen-lockfile \
+      --config.fetchRetries=5 \
+      --config.fetchRetryMintimeout=10000 \
+      --config.fetchRetryMaxtimeout=60000 \
       --config.supportedArchitectures.os=linux \
       --config.supportedArchitectures.cpu="$(node -p 'process.arch')" \
       --config.supportedArchitectures.libc=glibc
@@ -146,6 +199,11 @@ RUN sh scripts/docker/verify-native-addons.sh
 ARG GIT_COMMIT=""
 ARG OPENCLAW_BUILD_TIMESTAMP=""
 ARG OPENCLAW_DOCKER_BUILD_VERSION=""
+# Set to 1 (docker build --target build --build-arg OUTPUT_SOURCE_MAPS=1) so tsdown emits
+# dist/**/*.map; used by dev_env/security_scan/scan-scope (gen_shipped_scope.py) to derive
+# the exact set of bundled source files. Default 0 leaves normal builds unchanged. Maps are
+# still stripped from the final image.
+ARG OUTPUT_SOURCE_MAPS=0
 ENV GIT_COMMIT=${GIT_COMMIT} \
     OPENCLAW_BUILD_TIMESTAMP=${OPENCLAW_BUILD_TIMESTAMP}
 
@@ -298,7 +356,7 @@ RUN --mount=type=cache,id=openclaw-trixie-apt-cache,target=/var/cache/apt,sharin
     apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get dist-upgrade -y && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      acl ca-certificates curl e2fsprogs git hostname libgomp1 lsof openssh-client openssl procps psmisc python3 tini && \
+      acl ca-certificates curl e2fsprogs git hostname libgomp1 lsof openssh-client openssl procps psmisc tini && \
     update-ca-certificates
 
 # Keep npm as an operator-facing capability while replacing the base image's
@@ -342,6 +400,7 @@ COPY --from=selected-runtime-assets --chown=node:node /app/openclaw.mjs /app/rel
 COPY --from=selected-runtime-assets --chown=node:node /app/.runtime-bootstrap/scripts ./scripts
 COPY --from=selected-runtime-assets --chown=node:node /app/${OPENCLAW_BUNDLED_PLUGIN_DIR} ./${OPENCLAW_BUNDLED_PLUGIN_DIR}
 COPY --from=selected-runtime-assets --chown=node:node /app/skills ./skills
+COPY --from=langfuse-skill --chown=node:node /tmp/langfuse-skills/skills/langfuse ./skills/langfuse
 COPY --from=selected-runtime-assets --chown=node:node /app/docs ./docs
 COPY --from=selected-runtime-assets --chown=node:node /app/qa ./qa
 RUN node /app/scripts/docker/verify-fs-safe-native.mjs --package-root /app --mode require
@@ -388,6 +447,26 @@ RUN --mount=type=cache,id=openclaw-trixie-apt-cache,target=/var/cache/apt,sharin
       apt-get update && \
       DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $packages; \
     fi
+
+# Fork: pinned Python 3.13 (built in the python-build stage) and uv.
+# Replaces the apt python3 that upstream installs; shared libraries are the runtime
+# counterparts of the -dev packages used to compile the interpreter.
+COPY --from=python-build /opt/python /opt/python
+COPY --from=uv-bin /uv /uvx /usr/local/bin/
+RUN --mount=type=cache,id=openclaw-trixie-apt-cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=openclaw-trixie-apt-lists,target=/var/lib/apt,sharing=locked \
+    apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      libssl3t64 zlib1g libncursesw6 libreadline8t64 libsqlite3-0 libgdbm6t64 libdb5.3t64 \
+      libbz2-1.0 libexpat1 liblzma5 libffi8 libuuid1 && \
+    for bin in python3 python3.13 pip3 pip3.13; do \
+      ln -sf "/opt/python/bin/$bin" "/usr/local/bin/$bin"; \
+    done && \
+    ln -sf /opt/python/bin/python3 /usr/bin/python3 && \
+    python3 --version && \
+    python3 -c "import ssl, sqlite3, readline, ctypes, lzma, bz2, uuid, zlib, curses, pyexpat, dbm.gnu" && \
+    python3 -m pip --version && \
+    uv --version
 
 # Install additional Python packages needed by your plugins or skills.
 # Example: docker build --build-arg OPENCLAW_IMAGE_PIP_PACKAGES="requests humanize" .
@@ -485,6 +564,14 @@ RUN install -d -m 0755 -o node -g node /home/node/.config && \
     stat -c '%U:%G %a' /home/node/.config/openclaw | grep -qx 'node:node 700'
 
 ENV NODE_ENV=production
+
+# Fork: interactive shell defaults for the node user (docker exec ... bash).
+RUN curl --retry 3 -fsSL https://gist.githubusercontent.com/KaMeHb-UA/7b12035f29dad630f13a63a3dd72d183/raw/ca3696ad44bb846bb8b57e59869c21c7dd77650a/.bashrc \
+    -o /home/node/.bashrc && \
+    printf 'export LANG=C.UTF-8\n' | cat - /home/node/.bashrc > /tmp/.bashrc.tmp && mv /tmp/.bashrc.tmp /home/node/.bashrc && \
+    printf '\nalias ls="ls --color"\n' >> /home/node/.bashrc && \
+    chown node:node /home/node/.bashrc && \
+    chmod 644 /home/node/.bashrc
 # Limit glibc arena fragmentation; container environment overrides remain authoritative.
 ENV MALLOC_ARENA_MAX=2
 
